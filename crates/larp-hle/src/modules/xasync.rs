@@ -178,7 +178,11 @@ impl QueueAccounting {
         self: &Arc<Self>,
         term: &mut TermState,
     ) -> Option<(Vec<TermCallback>, RunningCallbackGuard)> {
-        if !term.terminated || term.outstanding != 0 || term.pending_callbacks.is_empty() {
+        if !term.terminated
+            || term.outstanding != 0
+            || term.running_callbacks != 0
+            || term.pending_callbacks.is_empty()
+        {
             return None;
         }
         let callbacks = std::mem::take(&mut term.pending_callbacks);
@@ -200,7 +204,7 @@ impl QueueAccounting {
         std::thread::spawn(move || {
             larp_tracy::thread_name("xasync: terminated callback");
             super::placement::title_thread();
-            let _guard = guard;
+            let _running = Running::enter(&guard.0);
             for callback in callbacks {
                 callback.run();
             }
@@ -245,8 +249,13 @@ impl Drop for RunningCallbackGuard {
     fn drop(&mut self) {
         let mut term = lock(&self.0.term);
         term.running_callbacks -= 1;
-        if term.running_callbacks == 0 {
-            self.0.term_cv.notify_all();
+        // A callback may itself have requested another notification. Claim
+        // it under the same lock so external waiters never see a false idle.
+        let next = self.0.take_ready_termination_callbacks(&mut term);
+        self.0.term_cv.notify_all();
+        drop(term);
+        if let Some((callbacks, guard)) = next {
+            QueueAccounting::spawn_termination_callbacks(callbacks, guard);
         }
     }
 }
@@ -281,15 +290,22 @@ thread_local! {
     /// The queues (their accounting) whose tasks this thread is running
     /// now, innermost last: a task that terminates its own queue and waits
     /// cannot wait for itself.
-    static RUNNING: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+    static RUNNING: std::cell::RefCell<Vec<(usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// Marks a task of a queue as running on this thread while it lives.
+/// Marks a task, a termination callback or siblings held by this thread.
 struct Running;
 
 impl Running {
     fn enter(accounting: &Arc<QueueAccounting>) -> Running {
-        RUNNING.with(|r| r.borrow_mut().push(Arc::as_ptr(accounting) as usize));
+        Self::holding(accounting, 1)
+    }
+
+    fn holding(accounting: &Arc<QueueAccounting>, count: usize) -> Running {
+        RUNNING.with(|r| {
+            r.borrow_mut()
+                .push((Arc::as_ptr(accounting) as usize, count))
+        });
         Running
     }
 
@@ -297,13 +313,29 @@ impl Running {
     /// end while this thread waits for it.
     fn depth(accounting: &Arc<QueueAccounting>) -> usize {
         let at = Arc::as_ptr(accounting) as usize;
-        RUNNING.with(|r| r.borrow().iter().filter(|&&q| q == at).count())
+        RUNNING.with(|r| {
+            r.borrow()
+                .iter()
+                .filter(|&&(q, _)| q == at)
+                .map(|&(_, n)| n)
+                .sum()
+        })
     }
 }
 
 impl Drop for Running {
     fn drop(&mut self) {
         RUNNING.with(|r| r.borrow_mut().pop());
+    }
+}
+
+fn cancel_pending(tasks: Vec<ScheduledTask>) {
+    let mut tasks = tasks.into_iter();
+    while let Some(task) = tasks.next() {
+        // The rest of this queue's drained batch cannot run until this
+        // callback returns. Keep their work guards alive for external waiters.
+        let _siblings = Running::holding(&task.work.0, tasks.len());
+        task.run(true);
     }
 }
 
@@ -706,6 +738,10 @@ pub fn XTaskQueueSubmitDelayedCallback(
 /// callbacks) has returned. With `wait == false`, returns promptly and runs
 /// cancellation/termination callbacks asynchronously.
 ///
+/// A canceled task also cannot wait for the remaining tasks of its own
+/// cancellation batch. A nested request from a termination callback is
+/// deferred until the current notification batch returns.
+///
 /// The GDK says not to pass `wait == true` from a thread that runs the
 /// queue's callbacks. When a task of the queue does so anyway, the call
 /// cannot wait for that task (it ends only after the call returns), nor
@@ -731,9 +767,7 @@ pub fn XTaskQueueTerminate(
         let mut term = lock(&accounting.term);
         term.terminated = true;
         accounting.terminated.store(true, Ordering::Release);
-        if !wait
-            && let Some(cb) = term_cb.take()
-        {
+        if !wait && let Some(cb) = term_cb.take() {
             term.pending_callbacks.push(cb);
         }
         accounting.term_cv.notify_all();
@@ -744,18 +778,14 @@ pub fn XTaskQueueTerminate(
             std::thread::spawn(move || {
                 larp_tracy::thread_name("xasync: cancel pending");
                 super::placement::title_thread();
-                for task in pending {
-                    task.run(true);
-                }
+                cancel_pending(pending);
             });
         }
         accounting.dispatch_pending_termination_callbacks();
         return S_OK;
     }
 
-    for task in pending {
-        task.run(true);
-    }
+    cancel_pending(pending);
     accounting.dispatch_pending_termination_callbacks();
     // Called from inside a task of this queue, that task (and any it runs
     // within) stays outstanding until this returns: not waited for, or the
@@ -764,6 +794,14 @@ pub fn XTaskQueueTerminate(
     let own = Running::depth(&accounting);
     if own > 0 {
         let mut term = lock(&accounting.term);
+        // A termination callback runs only after outstanding reaches zero.
+        // Its guard will dispatch the new callback after this batch returns.
+        if term.outstanding == 0 {
+            if let Some(cb) = term_cb {
+                term.pending_callbacks.push(cb);
+            }
+            return S_OK;
+        }
         term.held_by_waiters += own;
         accounting.term_cv.notify_all();
         let mut term = accounting
@@ -790,8 +828,8 @@ pub fn XTaskQueueTerminate(
         })
     };
     if let Some((cb, guard)) = sync_cb {
+        let _running = Running::enter(&guard.0);
         cb.run();
-        drop(guard);
     }
     S_OK
 }
@@ -1540,6 +1578,81 @@ mod tests {
 
     fn ctx(counts: &Counts) -> *mut c_void {
         (counts as *const Counts).cast_mut().cast()
+    }
+
+    #[test]
+    fn terminate_reentrant_cancel_and_notification() {
+        struct State {
+            queue: usize,
+            events: std::sync::mpsc::Sender<&'static str>,
+        }
+        extern "system" fn done(ctx: *mut c_void) {
+            // SAFETY: the test keeps State alive even on timeout.
+            let state = unsafe { &*ctx.cast::<State>() };
+            let _ = state.events.send("done");
+        }
+        extern "system" fn reenter(ctx: *mut c_void) {
+            // SAFETY: same lifetime as in done.
+            let state = unsafe { &*ctx.cast::<State>() };
+            XTaskQueueTerminate(state.queue as *const Queue, true, ctx, Some(done));
+            let _ = state.events.send("returned");
+        }
+        extern "system" fn first(ctx: *mut c_void, canceled: bool) {
+            if canceled {
+                reenter(ctx);
+            }
+        }
+        extern "system" fn sibling(ctx: *mut c_void, canceled: bool) {
+            // SAFETY: same lifetime as in done.
+            let state = unsafe { &*ctx.cast::<State>() };
+            if canceled {
+                let _ = state.events.send("sibling");
+            }
+        }
+
+        for wait in [true, false] {
+            for cancel in [true, false] {
+                let queue = manual_queue() as usize;
+                let (events, rx) = std::sync::mpsc::channel();
+                let state = Box::into_raw(Box::new(State { queue, events })) as usize;
+                let worker = std::thread::spawn(move || {
+                    let q = queue as *const Queue;
+                    let ctx = state as *mut c_void;
+                    if cancel {
+                        for cb in [first as Callback, sibling] {
+                            assert_eq!(
+                                XTaskQueueSubmitDelayedCallback(q, WORK, 0, ctx, Some(cb)),
+                                S_OK
+                            );
+                        }
+                    }
+                    assert_eq!(
+                        XTaskQueueTerminate(q, wait, ctx, (!cancel).then_some(reenter)),
+                        S_OK
+                    );
+                    XTaskQueueTerminate(q, true, std::ptr::null_mut(), None);
+                    // SAFETY: the external wait drained all callbacks.
+                    unsafe { drop(Box::from_raw(state as *mut State)) };
+                    XTaskQueueCloseHandle(q);
+                });
+                let mut events = Vec::new();
+                loop {
+                    match rx.recv_timeout(Duration::from_secs(5)) {
+                        Ok(event) => events.push(event),
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                        Err(_) => {
+                            panic!("deadlock: wait={wait}, cancel={cancel}, events={events:?}")
+                        }
+                    }
+                }
+                worker.join().unwrap();
+                if cancel {
+                    assert_eq!(events, ["returned", "sibling", "done"]);
+                } else {
+                    assert_eq!(events, ["returned", "done"]);
+                }
+            }
+        }
     }
 
     fn manual_queue() -> *const Queue {
